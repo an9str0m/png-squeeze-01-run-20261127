@@ -10,8 +10,9 @@ import { join } from 'node:path';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const START = Date.now();
-const SOFT_BUDGET_MS = 30000; // of the 60 s wall for the whole set: past this, screen fewer variants
+// The candidate list is FIXED (never pruned by the clock): two executions must write the same bytes,
+// and a wall-clock branch could make them differ. The list is sized to finish well inside the 60 s
+// wall on the practice set (~13 s on this machine, every instance answered by its first plan already).
 
 // ---------- CRC32 ----------
 const CRC_TABLE = new Int32Array(256);
@@ -267,7 +268,7 @@ function filterData(samples, width, height, bpp, mode) {
     }
     let bestF = 0;
     let bestSum = Infinity;
-    let bestRow = null;
+    const bestRow = new Uint8Array(stride);
     for (let f = 0; f < 5; f++) {
       filterRowInto(samples, rowAt, stride, bpp, prevAt, f, scratch, 0);
       let sum = 0;
@@ -278,7 +279,7 @@ function filterData(samples, width, height, bpp, mode) {
       if (sum < bestSum) {
         bestSum = sum;
         bestF = f;
-        bestRow = scratch.slice();
+        bestRow.set(scratch);
       }
     }
     out[outAt] = bestF;
@@ -291,21 +292,22 @@ function filterData(samples, width, height, bpp, mode) {
 function squeeze(rgba, width, height) {
   const { opaque, grey, colours } = analyse(rgba);
   const key = opaque ? -1 : transparentKey(rgba, grey);
-  const rich = Date.now() - START < SOFT_BUDGET_MS;
 
   // Candidate forms: {ct, samples, plte?, trns?, plans:[{mode, strategy}...]} in priority order.
   // NB: zlib's default memLevel (8) beat memLevel 9 on every practice instance, so it is left unset.
+  // The fixed-filter plans are the ones that actually won on the practice set (per-row MSAD and
+  // Average never won outside palette indices, whose data is small enough to keep MSAD for).
   const S0 = constants.Z_DEFAULT_STRATEGY;
   const SF = constants.Z_FILTERED;
   const fullPlans = [
     { mode: 'paeth', strategy: S0 },
-    { mode: 'msad', strategy: S0 },
     { mode: 'up', strategy: S0 },
     { mode: 'sub', strategy: S0 },
-    { mode: 'avg', strategy: S0 },
     { mode: 'paeth', strategy: SF },
-    { mode: 'msad', strategy: SF },
   ];
+  // The house baseline itself (RGBA, every row Paeth, level 9): screened in as a safety candidate on
+  // the branches that would otherwise lack it, so no instance is ever written larger than the baseline.
+  const baselineForm = { ct: 6, samples: rgba, plans: [{ mode: 'paeth', strategy: S0 }] };
   const forms = [];
   if (colours && !grey) {
     for (const order of ['count', 'luminance']) {
@@ -327,22 +329,25 @@ function squeeze(rgba, width, height) {
       const trns = new Uint8Array(2);
       new DataView(trns.buffer).setUint16(0, key);
       forms.push({ ct: 0, samples: samplesOf(rgba, 0), trns, plans: fullPlans });
-      forms.push({ ct: 4, samples: samplesOf(rgba, 4), plans: [{ mode: 'msad', strategy: S0 }] });
+      forms.push({ ct: 4, samples: samplesOf(rgba, 4), plans: [{ mode: 'paeth', strategy: S0 }, { mode: 'up', strategy: S0 }] });
     } else forms.push({ ct: 4, samples: samplesOf(rgba, 4), plans: fullPlans });
+    forms.push(baselineForm);
   } else if (!colours) {
-    if (opaque) forms.push({ ct: 2, samples: samplesOf(rgba, 2), plans: fullPlans });
-    else if (key >= 0) {
+    if (opaque) {
+      forms.push({ ct: 2, samples: samplesOf(rgba, 2), plans: fullPlans });
+      forms.push(baselineForm);
+    } else if (key >= 0) {
       const trns = new Uint8Array(6);
       const dv = new DataView(trns.buffer);
       dv.setUint16(0, (key >> 16) & 0xff);
       dv.setUint16(2, (key >> 8) & 0xff);
       dv.setUint16(4, key & 0xff);
       forms.push({ ct: 2, samples: samplesOf(rgba, 2), trns, plans: fullPlans });
-      forms.push({ ct: 6, samples: rgba, plans: [{ mode: 'paeth', strategy: S0 }] });
+      forms.push(baselineForm);
     } else forms.push({ ct: 6, samples: rgba, plans: fullPlans });
   } else {
     // palette exists and is not grey: the palette forms above lead; RGBA fixed-Paeth is the safety net
-    forms.push({ ct: 6, samples: rgba, plans: [{ mode: 'paeth', strategy: S0 }] });
+    forms.push(baselineForm);
   }
 
   let best = null;
@@ -351,10 +356,6 @@ function squeeze(rgba, width, height) {
     const filteredByMode = new Map();
     for (let pi = 0; pi < form.plans.length; pi++) {
       const plan = form.plans[pi];
-      // Refinement attempts are skipped once the set's soft budget is spent; the first plan of the
-      // first form always runs, so every instance is answered whatever happens.
-      if (pi >= 2 && Date.now() - START >= SOFT_BUDGET_MS) break;
-      if (pi >= 1 && Date.now() - START >= SOFT_BUDGET_MS + 15000) break;
       if (!filteredByMode.has(plan.mode)) {
         filteredByMode.set(plan.mode, filterData(form.samples, width, height, bpp, plan.mode));
       }
